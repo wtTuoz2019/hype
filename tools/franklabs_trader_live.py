@@ -8,15 +8,24 @@
   FRANKLABS_EMAIL / FRANKLABS_PASSWORD
   也可放同目录 franklabs.env（KEY=VALUE），或 ../web/.env
 
+Cookie 模式（推荐，绕过滑块）:
+  1. 浏览器登录 franklabs.cc → DevTools → Application → Cookies → 复制 session 值
+  2. python3 tools/franklabs_trader_live.py --set-cookie "session=你的值"
+  3. cron 用 --no-captcha：只用 Cookie，失效时推 Telegram 群通知
+
 示例:
   python3 tools/franklabs_trader_live.py --sync
   python3 tools/franklabs_trader_live.py --traders aoying --symbol BTC
   python3 tools/franklabs_trader_live.py --directory
+  python3 tools/franklabs_trader_live.py --login-save --directory   # 自动登录并存 Cookie
+  python3 tools/franklabs_trader_live.py --no-captcha --sync        # cron：只用 Cookie，失效推群
+  python3 tools/franklabs_trader_live.py --set-cookie "session=abc" # 手动设置 Cookie
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import ssl
@@ -25,10 +34,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
-from http.cookiejar import CookieJar
+from datetime import datetime, timedelta, timezone
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any
+
+import cv2
+import numpy as np
 
 try:
     import certifi
@@ -71,6 +83,91 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+COOKIE_FILE = ROOT / "franklabs_cookies.json"
+
+
+def _save_cookies(jar: CookieJar, path: Path = COOKIE_FILE) -> None:
+    """Persist session cookies so cron runs skip the slider captcha."""
+    rows = []
+    for c in jar:
+        rows.append({
+            "name": c.name,
+            "value": c.value,
+            "domain": c.domain,
+            "path": c.path,
+            "expires": c.expires,
+            "secure": c.secure,
+        })
+    path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+
+
+def _load_cookies(jar: CookieJar, path: Path = COOKIE_FILE) -> bool:
+    """Load persisted cookies; returns False when none/failed."""
+    if not path.is_file():
+        return False
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(rows, list) or not rows:
+        return False
+    for r in rows:
+        try:
+            jar.set_cookie(Cookie(
+                version=0,
+                name=r["name"],
+                value=r["value"],
+                port=None,
+                port_specified=False,
+                domain=r.get("domain", ""),
+                domain_specified=bool(r.get("domain")),
+                domain_initial_dot=r.get("domain", "").startswith("."),
+                path=r.get("path", "/"),
+                path_specified=bool(r.get("path")),
+                secure=bool(r.get("secure")),
+                expires=r.get("expires"),
+                discard=r.get("expires") is None,
+                comment=None,
+                comment_url=None,
+                rest={},
+            ))
+        except (KeyError, TypeError, ValueError):
+            return False
+    return True
+
+
+def _tg_notify(text: str) -> None:
+    """Best-effort Telegram group notification.
+
+    告警群优先 FRANKLABS_ALERT_CHAT_ID（默认 -5485116235），bot token 复用
+    web/.env 的 TELEGRAM_BOT_TOKEN。
+    """
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    # 告警群：FRANKLABS_ALERT_CHAT_ID 优先；未配置时用默认群
+    chat_id = (os.environ.get("FRANKLABS_ALERT_CHAT_ID") or "-5485116235").strip()
+    if not token or not chat_id:
+        print(f"[notify] skipped (no bot token): {text}")
+        return
+    if token.lower().startswith("bot") and ":" in token[3:]:
+        token = token[3:]
+    body = json.dumps({"chat_id": chat_id, "text": text}).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=body,
+        headers={"Content-Type": "application/json", "User-Agent": UA},
+    )
+    # Some local networks intercept TLS; fall back to unverified context.
+    for ctx in (_ssl_context(), ssl._create_unverified_context()):
+        try:
+            with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+                resp.read()
+            print("[notify] sent")
+            return
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+    print(f"[notify] failed: {last}")
+
+
 class Client:
     def __init__(self) -> None:
         self.jar = CookieJar()
@@ -106,8 +203,10 @@ class Client:
                     return json.loads(raw) if raw else {}
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode(errors="replace")
-                if exc.code in (502, 503, 504) and attempt + 1 < retries:
-                    time.sleep(1.5 * (attempt + 1))
+                if exc.code in (429, 502, 503, 504) and attempt + 1 < retries:
+                    wait = min(30, 8 * (attempt + 1)) if exc.code == 429 else 1.5 * (attempt + 1)
+                    print(f"[retry] HTTP {exc.code} wait {wait:.0f}s ({attempt + 1}/{retries})")
+                    time.sleep(wait)
                     last_err = RuntimeError(f"HTTP {exc.code} {url}: {detail[:300]}")
                     continue
                 raise RuntimeError(f"HTTP {exc.code} {url}: {detail[:300]}") from exc
@@ -119,20 +218,159 @@ class Client:
                 raise
         raise RuntimeError(str(last_err or "request failed"))
 
-    def login(self, email: str, password: str) -> dict:
+    def _login_challenge(self, email: str) -> dict:
         return self._req(
             "POST",
-            f"{API}/auth/login",
-            body={"email": email, "password": password},
+            f"{API}/auth/login-challenge",
+            body={"email": email},
             referer=f"{BASE}/login",
+            retries=6,
         )
+
+    @staticmethod
+    def _find_gap_x(bg_gray: np.ndarray, piece_y: int) -> int | None:
+        """Left edge of the dark cutout whose top row == piece_y.
+
+        The cutout is ~40x48. Dark decoys (borders/shadows) differ in size or
+        vertical offset; requiring y == piece_y plus piece-like dimensions and
+        picking the largest such blob isolates the real gap.
+        """
+        _, dark = cv2.threshold(bg_gray, 60, 255, cv2.THRESH_BINARY_INV)
+        contours, _ = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best: tuple[float, int] | None = None
+        for c in contours:
+            x, y, w, h = cv2.boundingRect(c)
+            if y == piece_y and 36 <= w <= 56 and 44 <= h <= 52:
+                area = float(cv2.contourArea(c))
+                if best is None or area > best[0]:
+                    best = (area, x)
+        if best is not None:
+            return best[1]
+        # Fallback 1: widest dark run in the middle row of the piece band.
+        ymid = min(159, max(0, piece_y + 24))
+        row = bg_gray[ymid] < 60
+        runs: list[tuple[int, int]] = []
+        start = -1
+        for j, d in enumerate(row):
+            if d and start < 0:
+                start = j
+            elif not d and start >= 0:
+                runs.append((start, j - 1))
+                start = -1
+        if start >= 0:
+            runs.append((start, 319))
+        wide = [(a, b) for a, b in runs if 35 <= b - a + 1 <= 55]
+        if wide:
+            return wide[0][0]
+        # Fallback 2: the gap blob may merge with nearby dark scenery into one
+        # oversized contour. Find the sharp light->dark transition inside any
+        # piece-like dark region in the band.
+        _, dark = cv2.threshold(bg_gray, 60, 255, cv2.THRESH_BINARY_INV)
+        contours, _ = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in contours:
+            x, y, w, h = cv2.boundingRect(c)
+            if abs(y - piece_y) <= 8 and w > 56 and h >= 44:
+                band = bg_gray[max(0, y):min(160, y + 48), :]
+                if band.size == 0:
+                    continue
+                col_dark = (band < 60).sum(axis=0) / band.shape[0] * 100
+                for cx in range(x, min(320, x + w)):
+                    if col_dark[cx] > 50:
+                        lookback = col_dark[max(0, cx - 5):cx]
+                        if len(lookback) > 0 and lookback.mean() < 30:
+                            return cx
+        return None
+
+    @staticmethod
+    def _solve_puzzle(challenge: dict) -> int:
+        """Return the slider x position that aligns the puzzle piece with the gap.
+
+        Frontend renders the 48px piece image with left = m/320 (m = slider
+        value, 0..272). The server expects m such that the piece lands on the
+        cutout; measured live, m == cutout left edge (contour x at y == piece_y).
+        """
+        bg_raw = base64.b64decode(challenge["background"].split(",", 1)[1])
+        bg = cv2.imdecode(np.frombuffer(bg_raw, np.uint8), cv2.IMREAD_COLOR)
+        if bg is None:
+            raise RuntimeError("无法解码验证图片")
+        piece_y = int(challenge.get("piece_y") or 0)
+        bg_gray = cv2.cvtColor(bg, cv2.COLOR_BGR2GRAY)
+        gap_x = Client._find_gap_x(bg_gray, piece_y)
+        if gap_x is None:
+            raise RuntimeError("验证图中没有缺口")
+        return max(0, min(272, gap_x))
+
+    def login(
+        self,
+        email: str,
+        password: str,
+        max_attempts: int = 8,
+        use_saved_cookies: bool = True,
+        save_cookies: bool = False,
+    ) -> dict:
+        """Log in, preferring a persisted session over the slider captcha.
+
+        1. If saved cookies exist and /auth/me accepts them, reuse the session.
+        2. Otherwise solve the slider captcha (fresh challenge per attempt;
+           a wrong answer invalidates the challenge, and the endpoint is rate
+           limited, so back off between attempts).
+        3. On success optionally persist cookies for later runs.
+        """
+        if use_saved_cookies and _load_cookies(self.jar):
+            try:
+                me = self.me()
+                if me.get("user") or me.get("id") or me.get("email"):
+                    if save_cookies:
+                        _save_cookies(self.jar)
+                    return me
+            except RuntimeError:
+                pass  # session expired; fall through to captcha login
+
+        last: dict = {}
+        for attempt in range(max_attempts):
+            challenge = self._login_challenge(email)
+            try:
+                position = self._solve_puzzle(challenge)
+            except RuntimeError as exc:
+                last = {"detail": str(exc)}
+                time.sleep(8)
+                continue
+            try:
+                result = self._req(
+                    "POST",
+                    f"{API}/auth/login",
+                    body={
+                        "email": email,
+                        "password": password,
+                        "challenge_id": challenge.get("challenge_id"),
+                        "challenge_position": position,
+                    },
+                    referer=f"{BASE}/login",
+                    retries=3,  # allow 429 backoff on the login POST itself
+                )
+                if save_cookies:
+                    _save_cookies(self.jar)
+                return result
+            except RuntimeError as exc:
+                msg = str(exc)
+                last = {"detail": msg}
+                # "验证图中没有缺口" = detection failure, retry with fresh challenge
+                if "没有缺口" in msg or "无法解码" in msg:
+                    time.sleep(3)
+                    continue
+                if "滑块" not in msg and "429" not in msg:
+                    raise  # credential error etc. — no point retrying
+                print(f"[login] attempt {attempt + 1} rejected: {msg[:80]}")
+                time.sleep(10)
+        raise RuntimeError(f"HTTP 400 {API}/auth/login: {json.dumps(last, ensure_ascii=False)}")
 
     def me(self) -> dict:
         return self._req("GET", f"{API}/auth/me")
 
     def trader_live(self, **params: Any) -> dict:
         qs = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None and v != ""})
-        return self._req("GET", f"{API}/trader-live?{qs}")
+        # 站点对 events 限流较严，多给几次 429 退避
+        return self._req("GET", f"{API}/trader-live?{qs}", retries=8)
 
     def directory(self) -> dict:
         return self.trader_live(action="directory")
@@ -198,7 +436,10 @@ class Client:
             return []
         rows: list[dict] = []
         seen: set[str] = set()
-        for tid in ids:
+        for i, tid in enumerate(ids):
+            if i:
+                time.sleep(8.0)
+            print(f"  [{i + 1}/{len(ids)}] {tid}")
             for item in self.pull_trader_events(
                 trader_id=tid,
                 symbol=symbol,
@@ -234,6 +475,42 @@ def resolve_trader_ids(client: Client, traders_arg: str) -> tuple[str, list[dict
     return ids, all_traders
 
 
+def _merge_with_previous(latest: Path, fresh: list[dict]) -> list[dict]:
+    """把本轮新拉到的记录合并进上一份 latest.json，避免 cron 只翻 1 页时丢掉历史。
+
+    同一 event_id 以新数据为准。每位交易员只保留最新一条 snapshot，防止持仓快照堆积。
+    """
+    old: list[dict] = []
+    if latest.is_file():
+        try:
+            prev = json.loads(latest.read_text(encoding="utf-8"))
+            old = [r for r in (prev.get("items") or []) if isinstance(r, dict)]
+        except (OSError, json.JSONDecodeError):
+            old = []
+    by_id: dict[str, dict] = {}
+    no_id: list[dict] = []
+    for row in old + fresh:
+        eid = str(row.get("event_id") or "")
+        if eid:
+            by_id[eid] = row
+        else:
+            no_id.append(row)
+    merged = list(by_id.values()) + no_id
+    latest_snap: dict[str, dict] = {}
+    kept: list[dict] = []
+    for row in merged:
+        if str(row.get("action") or "").lower() != "snapshot":
+            kept.append(row)
+            continue
+        tid = str(row.get("trader_id") or "")
+        prev = latest_snap.get(tid)
+        if prev is None or str(row.get("message_ts") or "") >= str(prev.get("message_ts") or ""):
+            latest_snap[tid] = row
+    kept.extend(latest_snap.values())
+    kept.sort(key=lambda r: str(r.get("message_ts") or ""), reverse=True)
+    return kept
+
+
 def write_sync(
     out_dir: Path,
     *,
@@ -242,10 +519,14 @@ def write_sync(
     directory: dict,
     items: list[dict],
     keep_snaps: int = 0,
+    push_days: int = 0,
 ) -> Path:
     """默认只覆盖 latest.json，避免每 5 分钟落一份 7MB+ 历史。
 
     keep_snaps>0 时才额外留 events_*.json，并自动删超出份数。
+    push_days>0 时额外写 push.json：只含最近 N 天事件 + 每人最新持仓
+    snapshot + 交易员目录，体积从 6-8MB 缩到几十 KB，供 HTTP 推送用
+    （避开 nginx body 限制和站点限流，全量数据仍留在本地）。
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -264,6 +545,31 @@ def write_sync(
     latest = out_dir / "latest.json"
     text = json.dumps(payload, ensure_ascii=False)
     latest.write_text(text, encoding="utf-8")
+
+    days = max(0, int(push_days))
+    if days > 0:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+        recent = [r for r in items if str(r.get("message_ts") or "") >= cutoff]
+        snaps: dict[str, dict] = {}
+        for row in recent:
+            if str(row.get("action") or "").lower() != "snapshot":
+                continue
+            tid = str(row.get("trader_id") or "")
+            prev = snaps.get(tid)
+            if prev is None or str(row.get("message_ts") or "") >= str(prev.get("message_ts") or ""):
+                snaps[tid] = row
+        push_items = recent + [s for s in snaps.values() if s not in recent]
+        push_payload = {
+            "fetched_at": payload["fetched_at"],
+            "traders": traders,
+            "symbol": symbol,
+            "count": len(push_items),
+            "directory": payload["directory"],
+            "items": push_items,
+        }
+        tmp = out_dir / "push.json.tmp"
+        tmp.write_text(json.dumps(push_payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(out_dir / "push.json")
 
     keep = max(0, int(keep_snaps))
     snap_path = ""
@@ -297,6 +603,8 @@ def main() -> int:
     _load_dotenv(ROOT / "franklabs.env")
     _load_dotenv(ROOT.parent / "web" / ".env")  # /www/wwwroot/hype/tools → ../web/.env
     _load_dotenv(ROOT.parent / "hype" / "web" / ".env")  # 本机 future_test/tools 布局
+    _load_dotenv(ROOT.parent.parent / "tools" / "franklabs.env")  # future_test/tools
+    _load_dotenv(ROOT.parent.parent / "tools" / ".env")  # future_test/tools/.env
 
     parser = argparse.ArgumentParser(description="拉取 franklabs K线实盘开单信息（默认全部交易员）")
     parser.add_argument("--email", default=os.environ.get("FRANKLABS_EMAIL", ""))
@@ -310,21 +618,101 @@ def main() -> int:
     parser.add_argument("--limit-print", type=int, default=12)
     parser.add_argument("--no-snapshots", action="store_true", help="不拉持仓 snapshot")
     parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=80,
+        help="每位交易员最多翻页数；cron 建议 1（最新一页含持仓 snapshot）",
+    )
+    parser.add_argument("--page-size", type=int, default=200, help="每页条数；cron 建议 50，降低限流")
+    parser.add_argument(
+        "--rotate",
+        type=int,
+        default=0,
+        help="每轮只拉 N 位交易员并轮转；0=全部。用来避开站点 429",
+    )
+    parser.add_argument(
         "--keep-snaps",
         type=int,
         default=0,
         help="额外保留 events_*.json 份数；默认 0=只覆盖 latest.json 并删光历史",
     )
+    parser.add_argument(
+        "--push-days",
+        type=int,
+        default=0,
+        help=">0 时额外写 push.json（最近 N 天事件+最新持仓 snapshot），体积几十 KB，供 HTTP 推送",
+    )
+    parser.add_argument(
+        "--login-save",
+        action="store_true",
+        help="登录成功后保存 Cookie 到 tools/franklabs_cookies.json（人工登录一次，cron 复用）",
+    )
+    parser.add_argument(
+        "--no-captcha",
+        action="store_true",
+        help="只用已保存 Cookie，不尝试滑块登录；失效时推 Telegram 群通知",
+    )
+    parser.add_argument(
+        "--set-cookie",
+        default="",
+        metavar="RAW",
+        help="直接设置 Cookie，格式 'session=abc123' 或 'name=val; name2=val2'（浏览器 DevTools 复制）",
+    )
+    parser.add_argument(
+        "--manual-login",
+        action="store_true",
+        help="打开浏览器登录页，人工过滑块后自动保存 Cookie（失效时用）",
+    )
     args = parser.parse_args()
 
-    if not args.email or not args.password:
+    if args.manual_login:
+        return manual_login()
+
+    if args.set_cookie:
+        # Parse raw cookie string and save
+        pairs = [p.strip() for p in args.set_cookie.split(";") if "=" in p]
+        rows = []
+        for pair in pairs:
+            name, _, value = pair.partition("=")
+            rows.append({
+                "name": name.strip(),
+                "value": value.strip(),
+                "domain": "franklabs.cc",
+                "path": "/",
+                "expires": None,
+                "secure": True,
+            })
+        COOKIE_FILE.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        print(f"saved {len(rows)} cookie(s) → {COOKIE_FILE}")
+        return 0
+
+    if not args.no_captcha and (not args.email or not args.password):
         print("请设置 FRANKLABS_EMAIL / FRANKLABS_PASSWORD，或写 tools/franklabs.env", file=sys.stderr)
         return 2
 
     client = Client()
-    login = client.login(args.email, args.password)
-    user = login.get("user") or {}
-    print(f"login ok user_id={user.get('id')} email={user.get('email')}")
+    if args.no_captcha:
+        # Cookie-only mode: fail fast with a group notification when expired.
+        if not _load_cookies(client.jar):
+            _tg_notify("⚠️ franklabs 采集：没有已保存的登录 Cookie。请先在本机运行：\npython3 tools/franklabs_trader_live.py --login-save --directory")
+            return 3
+        try:
+            login = client.me()
+        except RuntimeError as exc:
+            _tg_notify(f"⚠️ franklabs 登录已失效，需要手动重新登录。\n{exc}")
+            return 3
+        user = login.get("user") or {}
+        print(f"session ok user_id={user.get('id')} email={user.get('email')}")
+    else:
+        login = client.login(
+            args.email,
+            args.password,
+            save_cookies=args.login_save,
+        )
+        user = login.get("user") or {}
+        print(f"login ok user_id={user.get('id')} email={user.get('email')}")
+        if args.login_save:
+            print(f"cookies saved → {COOKIE_FILE}")
 
     if args.directory:
         data = client.directory()
@@ -352,13 +740,37 @@ def main() -> int:
         if args.traders.strip().lower() in ("", "all", "*", "全部"):
             trader_ids = ",".join(str(t["id"]) for t in (directory.get("traders") or []) if t.get("id"))
 
-    n_traders = len([x for x in trader_ids.split(",") if x])
+    all_ids = [x for x in trader_ids.split(",") if x]
+    pull_ids = all_ids
+    rotate_n = max(0, int(args.rotate))
+    rotate_path = Path(args.out_dir) / "rotate.json"
+    if rotate_n and len(all_ids) > rotate_n:
+        start = 0
+        if rotate_path.is_file():
+            try:
+                start = int(json.loads(rotate_path.read_text(encoding="utf-8")).get("next") or 0)
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                start = 0
+        start %= len(all_ids)
+        pull_ids = [all_ids[(start + i) % len(all_ids)] for i in range(rotate_n)]
+        rotate_path.parent.mkdir(parents=True, exist_ok=True)
+        rotate_path.write_text(
+            json.dumps({"next": (start + rotate_n) % len(all_ids), "pulled": pull_ids}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        print(f"rotate {rotate_n}/{len(all_ids)} start={start} → {','.join(pull_ids)}")
+
+    n_traders = len(pull_ids)
     print(f"pulling traders={n_traders} symbol={args.symbol or '*'} …")
     items = client.pull_all_events(
-        traders=trader_ids,
+        traders=",".join(pull_ids),
         symbol=args.symbol,
+        page_size=max(1, int(args.page_size)),
+        max_pages=max(1, int(args.max_pages)),
         include_snapshots=not args.no_snapshots,
     )
+    if args.sync:
+        items = _merge_with_previous(Path(args.out_dir) / "latest.json", items)
     print(f"events={len(items)}")
     for row in items[: args.limit_print]:
         print(
@@ -376,8 +788,9 @@ def main() -> int:
             directory=directory,
             items=items,
             keep_snaps=args.keep_snaps,
+            push_days=args.push_days,
         )
-        print(f"synced {path} (keep_snaps={args.keep_snaps})")
+        print(f"synced {path} (keep_snaps={args.keep_snaps}, push_days={args.push_days})")
 
     if args.out:
         payload = {
@@ -390,6 +803,133 @@ def main() -> int:
         Path(args.out).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         print(f"wrote {args.out}")
     return 0
+
+
+def manual_login(wait_sec: int = 300) -> int:
+    """用 Playwright 驱动本机 Chrome：自动填账号密码，人工只滑验证码。
+
+    用法: python3 franklabs_trader_live.py --manual-login
+    流程: 启动有头 Chrome → 打开 https://franklabs.cc/login →
+    自动填入 email/password → 用户只拖动滑块 → 点登录 →
+    检测登录成功 → 提取 session cookie → 保存并验证。
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("需要 playwright: pip3 install playwright（无需下载浏览器，用本机 Chrome）")
+        return 6
+
+    # 读取凭据
+    _load_dotenv(ROOT / "franklabs.env")
+    _load_dotenv(ROOT.parent / "web" / ".env")
+    _load_dotenv(ROOT.parent / "hype" / "web" / ".env")
+    _load_dotenv(ROOT.parent.parent / "tools" / "franklabs.env")
+    email = os.environ.get("FRANKLABS_EMAIL", "")
+    password = os.environ.get("FRANKLABS_PASSWORD", "")
+    if not email or not password:
+        print("缺少 FRANKLABS_EMAIL / FRANKLABS_PASSWORD，无法自动填入")
+        return 6
+
+    url = f"{BASE}/login"
+    with sync_playwright() as p:
+        try:
+            ctx = p.chromium.launch_persistent_context(
+                user_data_dir=str(Path.home() / ".franklabs-chrome-profile"),
+                headless=False, channel="chrome",
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+        except Exception:  # noqa: BLE001
+            # 回退：旧版临时窗口（cookie 不持久化，仅当次提取）
+            ctx = p.chromium.launch(headless=False, channel="chrome")
+            ctx = ctx.new_context()
+        page = ctx.new_page()
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        print(f"已打开浏览器: {url}")
+
+        # 自动填入账号密码（等页面渲染）
+        try:
+            page.wait_for_selector('input[type="email"], input[name="email"], input[placeholder*="邮箱"], input[placeholder*="邮件"]', timeout=10000)
+            email_sel = 'input[type="email"], input[name="email"], input[placeholder*="邮箱"], input[placeholder*="邮件"]'
+            page.fill(email_sel, email)
+            print(f"已填入邮箱: {email}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"填邮箱失败（请手动填）: {exc}")
+
+        try:
+            page.wait_for_selector('input[type="password"], input[name="password"]', timeout=5000)
+            page.fill('input[type="password"], input[name="password"]', password)
+            print("已填入密码")
+        except Exception as exc:  # noqa: BLE001
+            print(f"填密码失败（请手动填）: {exc}")
+
+        print("→ 请只需拖动滑块完成人机验证，然后点登录")
+        print(f"（最长等待 {wait_sec} 秒）")
+
+        deadline = time.time() + wait_sec
+        saved_cookies = []
+        last_url = page.url
+        while time.time() < deadline:
+            time.sleep(1)
+            try:
+                # 每秒检查一次 cookie：找 franklabs_session（主登录凭证）
+                # franklabs.cc 登录后设置 franklabs_session cookie
+                cookies = ctx.cookies()
+                fl_cookies = [c for c in cookies if "franklabs.cc" in (c.get("domain") or "") and c.get("name") and c.get("value")]
+                session_cookie = next((c for c in fl_cookies if c["name"] == "franklabs_session"), None)
+                if session_cookie:
+                    saved_cookies = fl_cookies
+                    print(f"检测到 franklabs_session (长度 {len(session_cookie['value'])})")
+                    break
+                # 也检查 URL 是否已离开登录页（可能登录成功跳转了）
+                current_url = page.url
+                if current_url != last_url and "/login" not in current_url:
+                    print(f"页面已跳转: {current_url}")
+                    cookies = ctx.cookies()
+                    fl_cookies = [c for c in cookies if "franklabs.cc" in (c.get("domain") or "") and c.get("name") and c.get("value")]
+                    session_cookie = next((c for c in fl_cookies if c["name"] == "franklabs_session"), None)
+                    if session_cookie:
+                        saved_cookies = fl_cookies
+                        print(f"检测到 franklabs_session (长度 {len(session_cookie['value'])})")
+                        break
+                    last_url = current_url
+            except Exception as e:
+                print(f"检测出错: {e}")
+                break
+
+        try:
+            ctx.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not saved_cookies:
+        print("超时：没有检测到登录 Cookie")
+        return 5
+
+    COOKIE_FILE.write_text(json.dumps([
+        {
+            "name": c["name"],
+            "value": c["value"],
+            "domain": c.get("domain", "franklabs.cc"),
+            "path": c.get("path", "/"),
+            "expires": None,
+            "secure": c.get("secure", True),
+        }
+        for c in saved_cookies
+    ], ensure_ascii=False), encoding="utf-8")
+    print(f"登录成功，Cookie 已保存 → {COOKIE_FILE}")
+
+    # 验证
+    try:
+        client = Client()
+        if _load_cookies(client.jar):
+            me = client.me()
+            user = me.get("user") or {}
+            print(f"session ok user_id={user.get('id')} email={user.get('email')}")
+            return 0
+    except RuntimeError as exc:
+        print(f"Cookie 已保存但验证失败: {exc}")
+        return 4
+    return 4
 
 
 if __name__ == "__main__":
