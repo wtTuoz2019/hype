@@ -628,8 +628,24 @@ def _fmt_num(val) -> str:
     return f"{num:,.2f}" if abs(num) < 1_000_000_000 else f"{num:,.0f}"
 
 
-def _signal_card_text(row: dict) -> str:
-    """一条开/加/减/平事件 → 群信号文字（对齐站内 signal_card 格式）。"""
+def _find_latest_snapshot(items: list[dict], trader_id: str) -> dict | None:
+    """从事件里找该交易员最新 snapshot（拿当前持仓/浮盈）。"""
+    best: dict | None = None
+    for row in items:
+        if str(row.get("action") or "").lower() != "snapshot":
+            continue
+        if str(row.get("trader_id") or "") != trader_id:
+            continue
+        if best is None or str(row.get("message_ts") or "") >= str(best.get("message_ts") or ""):
+            best = row
+    return best
+
+
+def _signal_card_text(row: dict, snap: dict | None = None) -> str:
+    """一条开/加/减/平事件 → 群信号文字（对齐站内 signal_card 格式）。
+
+    snap = 该交易员最新 snapshot：补当前持仓、持仓价值、浮盈、账户杠杆。
+    """
     label = _open_close_label(row)
     side = str(row.get("side") or "").lower()
     action = {"open": "开仓", "add": "加仓", "close": "平仓", "reduce": "减仓"}.get(
@@ -680,6 +696,44 @@ def _signal_card_text(row: dict) -> str:
         lines.append(f"强平价格：{_fmt_num(liq)} USDT")
     if when:
         lines.append(f"时间：{when}")
+
+    # ── 该交易员当前持仓（最新 snapshot）──
+    if snap:
+        positions = snap.get("positions") or []
+        acct_lev = str(snap.get("account_leverage") or "").strip()
+        if positions:
+            lines.append("")
+            lines.append(f"📊 当前持仓（{len(positions)} 单）：")
+            for p in positions:
+                p_side = "空" if str(p.get("side") or "") == "short" else "多"
+                p_sym = str(p.get("symbol") or "").upper()
+                p_lev = str(p.get("leverage") or "").strip()
+                p_entry = p.get("entry_price")
+                p_val = p.get("value")
+                p_upnl = p.get("unrealized_pnl")
+                seg = [f"  {p_side} {p_sym}"]
+                if p_entry:
+                    seg.append(f"均价 {_fmt_num(p_entry)}")
+                if p_lev:
+                    seg.append(f"{p_lev}x")
+                if p_val not in (None, ""):
+                    try:
+                        seg.append(f"价值 {_fmt_num(float(str(p_val).replace(',', '')))}")
+                    except (TypeError, ValueError):
+                        pass
+                if p_upnl not in (None, ""):
+                    try:
+                        upnl = float(str(p_upnl).replace(",", ""))
+                        arrow = "+" if upnl >= 0 else ""
+                        seg.append(f"浮盈 {arrow}{_fmt_num(upnl)}")
+                    except (TypeError, ValueError):
+                        pass
+                lines.append(" ".join(seg))
+        if acct_lev and acct_lev not in lev:
+            lines.append(f"账户杠杆：{acct_lev}x")
+        snap_ts = str(snap.get("message_ts") or "")[:16].replace("T", " ")
+        if snap_ts:
+            lines.append(f"（持仓更新于 {snap_ts}）")
     return "\n".join(lines)
 
 
@@ -762,7 +816,8 @@ def _push_new_open_group(out_dir: Path, items: list[dict]) -> None:
     fresh.sort(key=lambda pair: str(pair[1].get("message_ts") or ""))
     pushed = 0
     for eid, row in fresh[:20]:
-        _tg_send(_signal_card_text(row), chat_id=chat_id)
+        snap = _find_latest_snapshot(items, str(row.get("trader_id") or ""))
+        _tg_send(_signal_card_text(row, snap), chat_id=chat_id)
         pushed += 1
         time.sleep(0.5)  # Telegram 限速
     merged = list(seen) + [eid for eid, _ in fresh]
