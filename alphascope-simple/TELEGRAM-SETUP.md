@@ -20,11 +20,18 @@
    ```
    TELEGRAM_NOTIFY_CHAT_ID=-100xxxxxxxxxx
    TELEGRAM_SITE_URL=https://p.c7.pro
+   TELEGRAM_PUSH_HYPE=0
+   TELEGRAM_PUSH_FRANKLABS=0
+   TELEGRAM_GATE_REGISTER_URL=
+   TELEGRAM_AI_GROUP_URL=
    ```
+   `TELEGRAM_PUSH_HYPE=1` 推站内 hype 巨鲸；`TELEGRAM_PUSH_FRANKLABS=1` 推网站同步巨鲸。两路独立。
+   打开后每条新开/加/减/平按信号文字推群（交易员、方向、数量、价格、时间），底下两个按钮：第一步注册 GATE、第二步申请进入 AI 信号群。网址填进上面两行。
    可选：`TELEGRAM_NOTIFY_LABELS=开多,开空,加多,加空`（不填则全部动作都推）。
 3. `./deploy.sh`（会重启监控）。再执行：
-   `./.venv/bin/python manage.py telegram_ping`
-   群里应收到测试消息。之后 WebSocket 写入的新开单会自动推群。
+   `./.venv/bin/python manage.py telegram_ping --card`
+   群里应收到测试开单文字。之后打开对应开关，新开单才会推群。
+   网站同步在 cron `franklabs_sync.sh` 之后自动 `franklabs_push`。第一次打开只建基线，不把历史单刷出去。
 
 ## 进群开通 Pro
 流程：Telegram 登录 → 加入会员群 → 「我已入群，开通 Pro」→ 服务端 `getChatMember` 通过后写 `Profile.is_pro`。
