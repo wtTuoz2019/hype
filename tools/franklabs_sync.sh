@@ -31,4 +31,12 @@ fi
 rm -f "$OUT_DIR"/events_*.json
 
 # keep_snaps=0：只写 latest.json + meta.json
-exec "$PY" franklabs_trader_live.py --sync --traders all --keep-snaps 0
+"$PY" franklabs_trader_live.py --sync --traders all --keep-snaps 0
+
+# 网站同步推群：需 web/.env 里 TELEGRAM_PUSH_FRANKLABS=1
+cd ../web
+if [ -x "./.venv/bin/python" ]; then
+  ./.venv/bin/python manage.py franklabs_push || true
+else
+  "$PY" manage.py franklabs_push || true
+fi
