@@ -520,6 +520,7 @@ def write_sync(
     items: list[dict],
     keep_snaps: int = 0,
     push_days: int = 0,
+    push_group: bool = False,
 ) -> Path:
     """默认只覆盖 latest.json，避免每 5 分钟落一份 7MB+ 历史。
 
@@ -596,7 +597,183 @@ def write_sync(
         "keep_snaps": keep,
     }
     (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if push_group:
+        _push_new_open_group(out_dir, items)
     return latest
+
+
+def _open_close_label(row: dict) -> str:
+    """action+side → 中文信号 label；非开/加/减/平返回空。"""
+    action = str(row.get("action") or "").lower()
+    side = str(row.get("side") or "").lower()
+    table = {
+        ("open", "long"): "开多",
+        ("open", "short"): "开空",
+        ("add", "long"): "加多",
+        ("add", "short"): "加空",
+        ("close", "long"): "平多",
+        ("close", "short"): "平空",
+        ("reduce", "long"): "减多",
+        ("reduce", "short"): "减空",
+    }
+    return table.get((action, side), "")
+
+
+def _fmt_num(val) -> str:
+    try:
+        num = float(str(val).replace(",", "").replace("+", "").strip())
+    except (TypeError, ValueError):
+        return str(val or "").strip()
+    return f"{num:,.2f}" if abs(num) < 1_000_000_000 else f"{num:,.0f}"
+
+
+def _signal_card_text(row: dict) -> str:
+    """一条开/加/减/平事件 → 群信号文字（对齐站内 signal_card 格式）。"""
+    label = _open_close_label(row)
+    side = str(row.get("side") or "").lower()
+    action = {"open": "开仓", "add": "加仓", "close": "平仓", "reduce": "减仓"}.get(
+        str(row.get("action") or "").lower(), label or "开单"
+    )
+    side_word = "做空" if side == "short" else ("做多" if side == "long" else "")
+    coin = str(row.get("symbol") or row.get("source_symbol") or "").upper()
+    if coin and "USDT" not in coin:
+        coin = f"{coin}USDT"
+    lev = str(row.get("leverage") or row.get("account_leverage") or "").strip()
+    if lev and "x" not in lev.lower() and "倍" not in lev:
+        lev = f"{lev}x"
+    margin = str(row.get("margin_mode") or row.get("margin") or "").strip()
+    if lev and margin:
+        lev = f"{lev} | {margin}"
+    elif margin and not lev:
+        lev = margin
+    qty = str(row.get("change_value") or row.get("sz") or "").strip()
+    signed = action in ("开仓", "加仓")
+    if qty and signed and not qty.startswith(("+", "-")):
+        qty = "+" + qty
+    emoji = {"开仓": "🔴" if side_word == "做空" else "🟢", "加仓": "🟡", "减仓": "🟠", "平仓": "⚪"}.get(
+        action, "🟡"
+    )
+    ts_raw = str(row.get("message_ts") or "")
+    when = ts_raw[:16].replace("T", " ") if ts_raw else ""
+    lines = [
+        f"👤 交易员：【{row.get('trader_name') or row.get('trader_id') or '交易员'}】",
+        "",
+        f"{emoji} {action} | {coin or '—'} 永续",
+        f"方向：{side_word or '—'}",
+    ]
+    if lev:
+        lines.append(f"杠杆：{lev}")
+    if qty:
+        lines.append(f"{action}数量：{qty}")
+    px = row.get("execution_price") or row.get("position_entry_price") or ""
+    if px:
+        lines.append(f"{action}价格：{_fmt_num(px)} USDT")
+    entry = row.get("position_entry_price")
+    if entry:
+        lines.append(f"持仓均价：{_fmt_num(entry)} USDT")
+    size = row.get("position_size_after") or row.get("position_value_after") or ""
+    if size:
+        lines.append(f"总持仓量：{_fmt_num(size)}")
+    liq = row.get("liquidation_price") or row.get("liq_price") or row.get("liq") or ""
+    if liq:
+        lines.append(f"强平价格：{_fmt_num(liq)} USDT")
+    if when:
+        lines.append(f"时间：{when}")
+    return "\n".join(lines)
+
+
+def _tg_send(text: str, *, chat_id: str) -> None:
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    if not token or not chat_id:
+        print(f"[group] skipped (no token/chat): {text[:40]}")
+        return
+    if token.lower().startswith("bot") and ":" in token[3:]:
+        token = token[3:]
+    keyboard = []
+    gate = (os.environ.get("TELEGRAM_GATE_REGISTER_URL") or "").strip()
+    group = (os.environ.get("TELEGRAM_AI_GROUP_URL") or "").strip()
+    if gate:
+        keyboard.append([{"text": "第一步：注册GATE交易所", "url": gate}])
+    if group:
+        keyboard.append([{"text": "第二步：申请进入AI信号群", "url": group}])
+    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if keyboard:
+        payload["reply_markup"] = {"inline_keyboard": keyboard}
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": UA},
+        method="POST",
+    )
+    for ctx in (_ssl_context(), ssl._create_unverified_context()):
+        try:
+            with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+                resp.read()
+            print(f"[group] sent → {chat_id}")
+            return
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+    print(f"[group] failed: {last}")
+
+
+def _push_new_open_group(out_dir: Path, items: list[dict]) -> None:
+    """本地新开单推群：对比 pushed.json，推没推过的开/加/减/平。
+
+    开关 TELEGRAM_PUSH_FRANKLABS=1；群 = TELEGRAM_NOTIFY_CHAT_ID，
+    没配则退回 FRANKLABS_ALERT_CHAT_ID / 默认群。首次只建基线不刷屏。
+    """
+    if (os.environ.get("TELEGRAM_PUSH_FRANKLABS") or "") != "1":
+        return
+    chat_id = (
+        (os.environ.get("TELEGRAM_NOTIFY_CHAT_ID") or "").strip()
+        or (os.environ.get("FRANKLABS_ALERT_CHAT_ID") or "").strip()
+        or "-5485116235"
+    )
+    store = out_dir / "pushed.json"
+    seen: set[str] = set()
+    if store.is_file():
+        try:
+            loaded = json.loads(store.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                seen = {str(x) for x in loaded}
+        except (OSError, json.JSONDecodeError):
+            seen = set()
+
+    fresh: list[tuple[str, dict]] = []
+    all_ids: list[str] = []
+    for row in items:
+        if not _open_close_label(row):
+            continue
+        eid = str(row.get("event_id") or "")
+        if not eid:
+            continue
+        all_ids.append(eid)
+        if eid in seen:
+            continue
+        fresh.append((eid, row))
+
+    # 第一次跑：只记基线，不把历史刷出去
+    if not store.is_file():
+        store.write_text(json.dumps(all_ids[-8000:], ensure_ascii=False), encoding="utf-8")
+        print(f"[group] baseline only: {len(all_ids)} existing events recorded")
+        return
+
+    fresh.sort(key=lambda pair: str(pair[1].get("message_ts") or ""))
+    pushed = 0
+    for eid, row in fresh[:20]:
+        _tg_send(_signal_card_text(row), chat_id=chat_id)
+        pushed += 1
+        time.sleep(0.5)  # Telegram 限速
+    merged = list(seen) + [eid for eid, _ in fresh]
+    uniq: list[str] = []
+    mark: set[str] = set()
+    for eid in merged:
+        if eid not in mark:
+            mark.add(eid)
+            uniq.append(eid)
+    store.write_text(json.dumps(uniq[-8000:], ensure_ascii=False), encoding="utf-8")
+    print(f"[group] pushed={pushed} baseline_skip={len(fresh) - pushed}")
 
 
 def main() -> int:
@@ -641,6 +818,11 @@ def main() -> int:
         type=int,
         default=0,
         help=">0 时额外写 push.json（最近 N 天事件+最新持仓 snapshot），体积几十 KB，供 HTTP 推送",
+    )
+    parser.add_argument(
+        "--push-group",
+        action="store_true",
+        help="本地新开单直接推 Telegram 群（需 TELEGRAM_PUSH_FRANKLABS=1）；对比 pushed.json 去重",
     )
     parser.add_argument(
         "--login-save",
@@ -789,6 +971,7 @@ def main() -> int:
             items=items,
             keep_snaps=args.keep_snaps,
             push_days=args.push_days,
+            push_group=args.push_group,
         )
         print(f"synced {path} (keep_snaps={args.keep_snaps}, push_days={args.push_days})")
 

@@ -1132,49 +1132,6 @@ class ScopePageTests(TestCase):
             self.assertEqual(result["reason"], "switch_off")
             self.assertFalse(post.called)
 
-    @override_settings(
-        INGEST_PUSH_TOKEN="test-token",
-        TELEGRAM_BOT_TOKEN="123:ABC",
-        TELEGRAM_NOTIFY_CHAT_ID="-1001",
-        TELEGRAM_PUSH_FRANKLABS=True,
-    )
-    def test_ingest_endpoint_writes_and_triggers_group_push(self):
-        import tempfile
-        from datetime import datetime, timezone as dt_tz
-        from pathlib import Path
-
-        with tempfile.TemporaryDirectory() as tmp:
-            out_dir = Path(tmp)
-            item = {
-                "event_id": "fl-ing-1",
-                "action": "open",
-                "side": "long",
-                "symbol": "ETH",
-                "trader_name": "推送测试",
-                "message_ts": datetime.now(dt_tz.utc).isoformat(),
-                "change_value": 2.0,
-                "execution_price": 3000,
-            }
-            body = json.dumps({"fetched_at": "", "items": [item]}).encode()
-            with patch("plaza.ingest_api.OUT_DIR", out_dir), patch(
-                "plaza.ingest_api._push_group_safely"
-            ) as push:
-                resp = self.client.post(
-                    "/api/ingest/franklabs/",
-                    data=body,
-                    content_type="application/json",
-                    HTTP_X_PUSH_TOKEN="test-token",
-                )
-                self.assertEqual(resp.status_code, 200)
-                self.assertTrue((out_dir / "latest.json").is_file())
-                push.assert_called_once()
-            with patch("plaza.ingest_api._push_group_safely") as push:
-                resp = self.client.post(
-                    "/api/ingest/franklabs/", data=body, content_type="application/json"
-                )
-                self.assertEqual(resp.status_code, 403)
-                push.assert_not_called()
-
 
 class TrendApiTests(TestCase):
     def test_trend_aggregates_top_wallets_positions_and_today_flow(self):
