@@ -990,10 +990,13 @@ class ScopePageTests(TestCase):
         TELEGRAM_SITE_URL="https://p.c7.pro",
         TELEGRAM_NOTIFY_LABELS="",
         TELEGRAM_NOTIFY_SYNC=True,
+        TELEGRAM_PUSH_HYPE=True,
+        TELEGRAM_GATE_REGISTER_URL="https://example.com/gate",
+        TELEGRAM_AI_GROUP_URL="https://example.com/ai",
     )
     def test_telegram_group_notify_on_new_signal(self):
         from plaza.ingest import save_signal
-        from plaza.telegram_notify import format_signal_message
+        from plaza.telegram_notify import button_markup, format_signal_message
 
         leader = Leader.objects.create(name="群推钱包", address="0x" + "aa" * 20, enabled=True)
         with patch("plaza.telegram_notify._post") as post:
@@ -1014,13 +1017,163 @@ class ScopePageTests(TestCase):
                 }
             )
             self.assertTrue(post.called)
-            payload = post.call_args[0][1]
+            method, payload = post.call_args[0]
+            self.assertEqual(method, "sendMessage")
             self.assertEqual(payload["chat_id"], "-1001")
-            self.assertIn("开多", payload["text"])
-            self.assertIn("BTC", payload["text"])
+            self.assertIn("交易员：【群推钱包】", payload["text"])
+            self.assertIn("开仓 | BTCUSDT 永续", payload["text"])
+            self.assertIn("方向：做多", payload["text"])
+            self.assertIn("开仓数量：+1 BTC", payload["text"])
+            self.assertIn("开仓价格：100,000.00 USDT", payload["text"])
+            markup = payload["reply_markup"]
+            self.assertEqual(markup["inline_keyboard"][0][0]["text"], "第一步：注册GATE交易所")
+            self.assertEqual(markup["inline_keyboard"][1][0]["text"], "第二步：申请进入AI信号群")
         row = TradeSignal.objects.get(sig_id="sig:tg:1")
         text = format_signal_message(row)
         self.assertIn("群推钱包", text)
+        self.assertEqual(button_markup()["inline_keyboard"][0][0]["url"], "https://example.com/gate")
+
+    @override_settings(
+        TELEGRAM_BOT_TOKEN="123:ABC",
+        TELEGRAM_NOTIFY_CHAT_ID="-1001",
+        TELEGRAM_NOTIFY_SYNC=True,
+        TELEGRAM_PUSH_HYPE=False,
+    )
+    def test_telegram_hype_switch_off_skips_push(self):
+        from plaza.ingest import save_signal
+
+        leader = Leader.objects.create(name="关开关", address="0x" + "bb" * 20, enabled=True)
+        with patch("plaza.telegram_notify._post") as post:
+            save_signal(
+                {
+                    "id": "sig:tg:off",
+                    "leader": leader.address,
+                    "time": int(time.time() * 1000),
+                    "coin": "ETH",
+                    "action": "open",
+                    "side": "short",
+                    "label": "开空",
+                    "prev_szi": "0",
+                    "szi": "-1",
+                    "delta_szi": "-1",
+                    "px": "3000",
+                }
+            )
+            self.assertFalse(post.called)
+
+    @override_settings(
+        TELEGRAM_BOT_TOKEN="123:ABC",
+        TELEGRAM_NOTIFY_CHAT_ID="-1001",
+        TELEGRAM_PUSH_FRANKLABS=True,
+        TELEGRAM_GATE_REGISTER_URL="https://example.com/gate",
+        TELEGRAM_AI_GROUP_URL="https://example.com/ai",
+    )
+    def test_franklabs_push_baseline_then_new_card(self):
+        import tempfile
+        from datetime import datetime, timezone as dt_tz
+        from pathlib import Path
+
+        from plaza.telegram_notify import push_franklabs_new_events
+
+        with tempfile.TemporaryDirectory() as tmp:
+            latest = Path(tmp) / "latest.json"
+            now = datetime.now(dt_tz.utc).isoformat()
+            first_item = {
+                "event_id": "fl-1",
+                "action": "open",
+                "side": "short",
+                "symbol": "BTC",
+                "trader_name": "网站鲸鱼",
+                "message_ts": now,
+                "change_value": 1.5,
+                "execution_price": 90000,
+                "leverage": 20,
+            }
+            latest.write_text(
+                json.dumps({"fetched_at": now, "items": [first_item]}),
+                encoding="utf-8",
+            )
+            with patch(
+                "plaza.franklabs_trend.franklabs_json_paths", return_value=[latest]
+            ), patch("plaza.telegram_notify._post") as post:
+                post.return_value = {"ok": True}
+                baseline = push_franklabs_new_events()
+                self.assertTrue(baseline["baseline"])
+                self.assertFalse(post.called)
+                second = dict(first_item)
+                second["event_id"] = "fl-2"
+                second["action"] = "add"
+                latest.write_text(
+                    json.dumps({"fetched_at": now, "items": [first_item, second]}),
+                    encoding="utf-8",
+                )
+                nxt = push_franklabs_new_events()
+                self.assertEqual(nxt["pushed"], 1)
+                self.assertTrue(post.called)
+                method, payload = post.call_args[0]
+                self.assertEqual(method, "sendMessage")
+                self.assertIn("交易员：【网站鲸鱼】", payload["text"])
+                self.assertIn("加仓 | BTCUSDT 永续", payload["text"])
+                self.assertIn("方向：做空", payload["text"])
+                markup = payload["reply_markup"]
+                self.assertEqual(markup["inline_keyboard"][0][0]["text"], "第一步：注册GATE交易所")
+                self.assertEqual(markup["inline_keyboard"][1][0]["text"], "第二步：申请进入AI信号群")
+
+    @override_settings(
+        TELEGRAM_BOT_TOKEN="123:ABC",
+        TELEGRAM_NOTIFY_CHAT_ID="-1001",
+        TELEGRAM_PUSH_FRANKLABS=False,
+    )
+    def test_franklabs_push_switch_off(self):
+        from plaza.telegram_notify import push_franklabs_new_events
+
+        with patch("plaza.telegram_notify._post") as post:
+            result = push_franklabs_new_events()
+            self.assertEqual(result["reason"], "switch_off")
+            self.assertFalse(post.called)
+
+    @override_settings(
+        INGEST_PUSH_TOKEN="test-token",
+        TELEGRAM_BOT_TOKEN="123:ABC",
+        TELEGRAM_NOTIFY_CHAT_ID="-1001",
+        TELEGRAM_PUSH_FRANKLABS=True,
+    )
+    def test_ingest_endpoint_writes_and_triggers_group_push(self):
+        import tempfile
+        from datetime import datetime, timezone as dt_tz
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            item = {
+                "event_id": "fl-ing-1",
+                "action": "open",
+                "side": "long",
+                "symbol": "ETH",
+                "trader_name": "推送测试",
+                "message_ts": datetime.now(dt_tz.utc).isoformat(),
+                "change_value": 2.0,
+                "execution_price": 3000,
+            }
+            body = json.dumps({"fetched_at": "", "items": [item]}).encode()
+            with patch("plaza.ingest_api.OUT_DIR", out_dir), patch(
+                "plaza.ingest_api._push_group_safely"
+            ) as push:
+                resp = self.client.post(
+                    "/api/ingest/franklabs/",
+                    data=body,
+                    content_type="application/json",
+                    HTTP_X_PUSH_TOKEN="test-token",
+                )
+                self.assertEqual(resp.status_code, 200)
+                self.assertTrue((out_dir / "latest.json").is_file())
+                push.assert_called_once()
+            with patch("plaza.ingest_api._push_group_safely") as push:
+                resp = self.client.post(
+                    "/api/ingest/franklabs/", data=body, content_type="application/json"
+                )
+                self.assertEqual(resp.status_code, 403)
+                push.assert_not_called()
 
 
 class TrendApiTests(TestCase):

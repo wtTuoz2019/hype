@@ -1,33 +1,39 @@
 """把新开单快讯推到 Telegram 群。
 
 配置（.env）：
-  TELEGRAM_BOT_TOKEN=...          # 已有登录机器人即可复用
-  TELEGRAM_NOTIFY_CHAT_ID=-100…   # 目标群/频道 ID（负数）
+  TELEGRAM_BOT_TOKEN=...
+  TELEGRAM_NOTIFY_CHAT_ID=-100…
   TELEGRAM_SITE_URL=https://p.c7.pro
-  TELEGRAM_NOTIFY_LABELS=         # 可选，逗号分隔；空=全部动作都推
-
-建群步骤：
-  1. 把机器人拉进群，并给「发消息」权限
-  2. 在群里随便发一条消息后，访问
-     https://api.telegram.org/bot<TOKEN>/getUpdates
-     从 chat.id 抄到 TELEGRAM_NOTIFY_CHAT_ID
-  3. ./deploy.sh 或重启监控进程
-  4. python manage.py telegram_ping 试发一条
+  TELEGRAM_NOTIFY_LABELS=
+  TELEGRAM_PUSH_HYPE=0              # 站内 hype 巨鲸，1=开
+  TELEGRAM_PUSH_FRANKLABS=0         # 网站同步巨鲸，1=开
+  TELEGRAM_GATE_REGISTER_URL=       # 第一步按钮，稍后填
+  TELEGRAM_AI_GROUP_URL=            # 第二步按钮，稍后填
 """
 
 from __future__ import annotations
 
 import json
 import threading
-import urllib.error
-import urllib.parse
 import urllib.request
 
 from django.conf import settings
 
 
-def _enabled() -> bool:
+def _bot_ready() -> bool:
     return bool((settings.TELEGRAM_BOT_TOKEN or "").strip() and (settings.TELEGRAM_NOTIFY_CHAT_ID or "").strip())
+
+
+def _flag(name: str) -> bool:
+    return bool(getattr(settings, name, False))
+
+
+def hype_push_on() -> bool:
+    return _bot_ready() and _flag("TELEGRAM_PUSH_HYPE")
+
+
+def franklabs_push_on() -> bool:
+    return _bot_ready() and _flag("TELEGRAM_PUSH_FRANKLABS")
 
 
 def _wanted_label(label: str) -> bool:
@@ -38,56 +44,69 @@ def _wanted_label(label: str) -> bool:
     return str(label or "") in allow
 
 
-def _post(method: str, payload: dict) -> dict:
+def _token() -> str:
     token = settings.TELEGRAM_BOT_TOKEN.strip()
+    # 有人会把接口前缀 bot 一起贴进来；真正 token 是 数字:密钥
+    if token.lower().startswith("bot") and ":" in token[3:]:
+        token = token[3:]
+    return token
+
+
+def _post(method: str, payload: dict) -> dict:
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/{method}",
+        f"https://api.telegram.org/bot{_token()}/{method}",
         data=body,
         headers={"Content-Type": "application/json", "User-Agent": "alphascope-notify"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with urllib.request.urlopen(req, timeout=20) as resp:
         data = json.loads(resp.read().decode("utf-8") or "{}")
     if not data.get("ok"):
         raise RuntimeError(data.get("description") or "telegram api failed")
     return data
 
 
+def button_markup() -> dict | None:
+    """两个 URL 按钮。网址空则跳过该按钮。"""
+    gate = (getattr(settings, "TELEGRAM_GATE_REGISTER_URL", "") or "").strip()
+    group = (getattr(settings, "TELEGRAM_AI_GROUP_URL", "") or "").strip()
+    row = []
+    if gate:
+        row.append({"text": "第一步：注册GATE交易所", "url": gate})
+    if group:
+        row.append({"text": "第二步：申请进入AI信号群", "url": group})
+    if not row:
+        return None
+    keyboard = [[btn] for btn in row]
+    return {"inline_keyboard": keyboard}
+
+
 def format_signal_message(row) -> str:
-    name = (row.leader.name or "").strip() or (row.leader.address[:8] + "…" + row.leader.address[-4:])
-    coin = row.coin or "—"
-    label = row.label or row.action or "—"
-    px = row.px or "—"
-    site = (getattr(settings, "TELEGRAM_SITE_URL", "") or "https://p.c7.pro").rstrip("/")
-    lines = [
-        "🔔 开单快讯",
-        f"{name}",
-        f"{coin}  ·  {label}  ·  均价 {px}",
-    ]
-    if row.delta_szi:
-        lines.append(f"仓位变化 {row.prev_szi or '?'} → {row.szi or '?'}（Δ{row.delta_szi}）")
-    lines.append(f"{site}/?wallet={row.leader_id}")
-    return "\n".join(lines)
+    from plaza.signal_card import card_from_hype, format_signal_text
+
+    return format_signal_text(card_from_hype(row))
 
 
-def send_text(text: str, *, chat_id: str | None = None) -> None:
-    if not _enabled() and not chat_id:
+def send_text(text: str, *, chat_id: str | None = None, buttons: bool = True) -> None:
+    if not _bot_ready() and not chat_id:
         raise RuntimeError("未配置 TELEGRAM_BOT_TOKEN / TELEGRAM_NOTIFY_CHAT_ID")
     target = (chat_id or settings.TELEGRAM_NOTIFY_CHAT_ID or "").strip()
-    _post(
-        "sendMessage",
-        {
-            "chat_id": target,
-            "text": text,
-            "disable_web_page_preview": True,
-        },
-    )
+    payload = {
+        "chat_id": target,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    if buttons:
+        markup = button_markup()
+        if markup:
+            payload["reply_markup"] = markup
+    _post("sendMessage", payload)
 
 
 def notify_trade_signal(signal_id: int) -> None:
-    """默认异步推送，不拖慢 WebSocket 写库。测试可设 TELEGRAM_NOTIFY_SYNC=True。"""
-    if not _enabled():
+    """默认异步推送。需 TELEGRAM_PUSH_HYPE=1。测试可设 TELEGRAM_NOTIFY_SYNC=True。"""
+    if not hype_push_on():
         return
 
     def _run() -> None:
@@ -112,3 +131,83 @@ def notify_trade_signal(signal_id: int) -> None:
         _run()
     else:
         threading.Thread(target=_run, name=f"tg-notify-{signal_id}", daemon=True).start()
+
+
+def push_franklabs_new_events(*, limit: int = 20) -> dict:
+    """读 latest.json，只推尚未推过的开/加/减/平。首次只建基线，不刷屏。"""
+    from plaza.franklabs_trend import _pack_open_close, franklabs_json_paths, load_franklabs_payload
+    from plaza.signal_card import card_from_franklabs, format_signal_text
+
+    result = {"ok": True, "pushed": 0, "baseline": False, "skipped": 0, "reason": ""}
+    if not franklabs_push_on():
+        result["reason"] = "switch_off"
+        return result
+    raw = load_franklabs_payload()
+    if not raw:
+        result["reason"] = "no_sync"
+        return result
+
+    store = None
+    for path in franklabs_json_paths():
+        if path.is_file():
+            store = path.parent / "pushed.json"
+            break
+    if store is None:
+        result["reason"] = "no_store"
+        return result
+
+    seen: set[str] = set()
+    if store.is_file():
+        try:
+            loaded = json.loads(store.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                seen = {str(x) for x in loaded}
+        except (OSError, json.JSONDecodeError):
+            seen = set()
+
+    items = [row for row in (raw.get("items") or []) if isinstance(row, dict)]
+    fresh = []
+    for row in items:
+        packed = _pack_open_close(row)
+        if not packed:
+            continue
+        eid = str(row.get("event_id") or packed.get("id") or "")
+        if not eid:
+            continue
+        if eid in seen:
+            continue
+        fresh.append((eid, row))
+
+    # 第一次打开：记下现有 id，不把历史全推出去
+    if not store.is_file():
+        ids = []
+        for row in items:
+            packed = _pack_open_close(row)
+            if packed:
+                eid = str(row.get("event_id") or packed.get("id") or "")
+                if eid:
+                    ids.append(eid)
+        store.write_text(json.dumps(ids[-8000:], ensure_ascii=False), encoding="utf-8")
+        result["baseline"] = True
+        result["skipped"] = len(ids)
+        return result
+
+    fresh.sort(key=lambda pair: str(pair[1].get("message_ts") or ""))
+    pushed_ids = list(seen)
+    for eid, row in fresh[: max(1, int(limit))]:
+        send_text(format_signal_text(card_from_franklabs(row)))
+        pushed_ids.append(eid)
+        result["pushed"] += 1
+    # 超出本轮上限的也记下来，避免下轮重复；未推的下轮不再当新单
+    for eid, _row in fresh[max(1, int(limit)) :]:
+        pushed_ids.append(eid)
+        result["skipped"] += 1
+    uniq: list[str] = []
+    seen2: set[str] = set()
+    for eid in pushed_ids:
+        if eid in seen2:
+            continue
+        seen2.add(eid)
+        uniq.append(eid)
+    store.write_text(json.dumps(uniq[-8000:], ensure_ascii=False), encoding="utf-8")
+    return result

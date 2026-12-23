@@ -2,6 +2,7 @@
 
 安全：请求头 X-Push-Token 必须等于 INGEST_PUSH_TOKEN（web/.env 配置）。
 接口不做登录校验，但 token 不对一律 403，且只写固定目录，不执行任何内容。
+推送成功后顺手触发「新开单推群」（TELEGRAM_PUSH_FRANKLABS=1 时生效）。
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -91,4 +93,22 @@ def franklabs_ingest(request):
     except OSError as exc:
         return JsonResponse({"ok": False, "detail": f"write failed: {exc}"}, status=500)
 
+    # 落盘成功后顺手推群：读刚落盘的 latest.json，推没推过的开/加/减/平。
+    # 后台线程执行，推送失败不影响接口 200。
+    threading.Thread(target=_push_group_safely, name="franklabs-tg-push", daemon=True).start()
+
     return JsonResponse({"ok": True, "count": clean["count"], "path": str(latest)})
+
+
+def _push_group_safely() -> None:
+    from django.db import close_old_connections
+
+    close_old_connections()
+    try:
+        from plaza.telegram_notify import push_franklabs_new_events
+
+        push_franklabs_new_events()
+    except Exception as exc:  # noqa: BLE001
+        print(f"franklabs 推群失败: {exc}", flush=True)
+    finally:
+        close_old_connections()
