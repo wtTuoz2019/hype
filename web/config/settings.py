@@ -150,11 +150,20 @@ TELEGRAM_BOT_USERNAME = os.environ.get("TELEGRAM_BOT_USERNAME", "")
 TELEGRAM_NOTIFY_CHAT_ID = os.environ.get("TELEGRAM_NOTIFY_CHAT_ID", "")
 TELEGRAM_SITE_URL = os.environ.get("TELEGRAM_SITE_URL", "https://p.c7.pro")
 TELEGRAM_NOTIFY_LABELS = os.environ.get("TELEGRAM_NOTIFY_LABELS", "")  # 空=全部；如 开多,开空,加多,加空
+# 巨鲸开单推群：两路独立开关。1=开，0=关。按钮网址稍后填。
+TELEGRAM_PUSH_HYPE = os.environ.get("TELEGRAM_PUSH_HYPE", "0") == "1"
+TELEGRAM_PUSH_FRANKLABS = os.environ.get("TELEGRAM_PUSH_FRANKLABS", "0") == "1"
+TELEGRAM_GATE_REGISTER_URL = os.environ.get("TELEGRAM_GATE_REGISTER_URL", "")
+TELEGRAM_AI_GROUP_URL = os.environ.get("TELEGRAM_AI_GROUP_URL", "")
 # Pro 资格群：默认复用推送群；私密群务必填邀请链接
 TELEGRAM_PRO_CHAT_ID = os.environ.get("TELEGRAM_PRO_CHAT_ID", "")
 TELEGRAM_PRO_INVITE_URL = os.environ.get("TELEGRAM_PRO_INVITE_URL", "")
 # 跟单 API 白名单提示用的服务器出口 IP（写入交易所 IP 限制）
 COPY_API_WHITELIST_IP = os.environ.get("COPY_API_WHITELIST_IP", "")
+# franklabs 本地采集推送接口（POST /api/ingest/franklabs/）鉴权 token；空=接口关闭
+INGEST_PUSH_TOKEN = os.environ.get("INGEST_PUSH_TOKEN", "")
+# franklabs 采集失效告警群（登出/抓取失败推送到这个群）；空=不推
+FRANKLABS_ALERT_CHAT_ID = os.environ.get("FRANKLABS_ALERT_CHAT_ID", "-5485116235")
 # 热门源上榜/自动停用门槛：30 日 ROI 小数（0=只要>0；0.1=须>10%）。只改 .env 即可。
 try:
     HYPE_MIN_ROI_30D = float(os.environ.get("HYPE_MIN_ROI_30D", "0") or 0)
