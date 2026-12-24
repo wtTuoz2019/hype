@@ -702,9 +702,27 @@ def _signal_card_text(row: dict, snap: dict | None = None) -> str:
         lev = f"{lev} | {margin}"
     elif margin and not lev:
         lev = margin
-    qty = str(row.get("change_value") or row.get("sz") or "").strip()
+    qty_raw = str(row.get("change_value") or "").strip()
+    unit = str(row.get("change_unit") or "").strip().upper()
+    base_coin = coin.split("USDT")[0]
+    qty_note = ""
+    if qty_raw and unit == base_coin:
+        # 明确标了币数量单位（罕见）
+        qty = f"{_fmt_num(qty_raw)} {unit}"
+    elif qty_raw:
+        # change_value 是 USDT 名义价值（已用 snapshot pnl_pct/value 交叉验证），换算成币数量
+        px_for_qty = row.get("position_entry_price") or row.get("execution_price")
+        if px_for_qty:
+            try:
+                coins = float(qty_raw.replace(",", "")) / float(str(px_for_qty).replace(",", ""))
+                qty_note = f"（≈{coins:,.2f} {base_coin}）"
+            except (TypeError, ValueError, ZeroDivisionError):
+                qty_note = ""
+        qty = f"{_fmt_num(qty_raw)} USDT"
+    else:
+        qty = ""
     signed = action in ("开仓", "加仓")
-    if qty and signed and not qty.startswith(("+", "-")):
+    if qty and signed and not qty.startswith(("+", "-")) and unit != base_coin:
         qty = "+" + qty
     emoji = {"开仓": "🔴" if side_word == "做空" else "🟢", "加仓": "🟡", "减仓": "🟠", "平仓": "⚪"}.get(
         action, "🟡"
@@ -720,16 +738,16 @@ def _signal_card_text(row: dict, snap: dict | None = None) -> str:
     if lev:
         lines.append(f"杠杆：{lev}")
     if qty:
-        lines.append(f"{action}数量：{qty}")
+        lines.append(f"{action}金额：{qty}{qty_note}")
     px = row.get("execution_price") or row.get("position_entry_price") or ""
     if px:
         lines.append(f"{action}价格：{_fmt_num(px)} USDT")
     entry = row.get("position_entry_price")
     if entry:
         lines.append(f"持仓均价：{_fmt_num(entry)} USDT")
-    size = row.get("position_size_after") or row.get("position_value_after") or ""
+    size = row.get("position_value_after") or row.get("position_size_after") or ""
     if size:
-        lines.append(f"总持仓量：{_fmt_num(size)}")
+        lines.append(f"持仓价值：{_fmt_num(size)} USDT")
     liq = row.get("liquidation_price") or row.get("liq_price") or row.get("liq") or ""
     if liq:
         lines.append(f"强平价格：{_fmt_num(liq)} USDT")
