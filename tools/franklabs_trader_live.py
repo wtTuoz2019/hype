@@ -641,6 +641,45 @@ def _find_latest_snapshot(items: list[dict], trader_id: str) -> dict | None:
     return best
 
 
+def _to_bjt(ts_raw: str) -> str:
+    """UTC ISO 时间 → 北京时间 'YYYY-MM-DD HH:MM'；解析失败退回原样截取。"""
+    ts_raw = str(ts_raw or "").strip()
+    if not ts_raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return ts_raw[:16].replace("T", " ")
+
+
+def _event_dedup_key(row: dict) -> str:
+    """同一交易员连发的同方向同币种加/减单合并成一条（源站会连发多条）。
+
+    key 用「交易员+方向+币种」（跨小时也能合并）；发送时选 change_value 最大
+    （最新一笔）的那条，其时间/数量即代表这一轮操作。
+    """
+    return "|".join(
+        [
+            str(row.get("trader_id") or ""),
+            str(row.get("action") or "").lower(),
+            str(row.get("side") or "").lower(),
+            str(row.get("symbol") or row.get("source_symbol") or "").upper(),
+        ]
+    )
+
+
+def _pick_latest_of_group(rows: list[dict]) -> dict:
+    """同组多条里选 message_ts 最新的一条。"""
+    best = rows[0]
+    for row in rows[1:]:
+        if str(row.get("message_ts") or "") >= str(best.get("message_ts") or ""):
+            best = row
+    return best
+
+
 def _signal_card_text(row: dict, snap: dict | None = None) -> str:
     """一条开/加/减/平事件 → 群信号文字（对齐站内 signal_card 格式）。
 
@@ -671,7 +710,7 @@ def _signal_card_text(row: dict, snap: dict | None = None) -> str:
         action, "🟡"
     )
     ts_raw = str(row.get("message_ts") or "")
-    when = ts_raw[:16].replace("T", " ") if ts_raw else ""
+    when = _to_bjt(ts_raw)
     lines = [
         f"👤 交易员：【{row.get('trader_name') or row.get('trader_id') or '交易员'}】",
         "",
@@ -731,7 +770,7 @@ def _signal_card_text(row: dict, snap: dict | None = None) -> str:
                 lines.append(" ".join(seg))
         if acct_lev and acct_lev not in lev:
             lines.append(f"账户杠杆：{acct_lev}x")
-        snap_ts = str(snap.get("message_ts") or "")[:16].replace("T", " ")
+        snap_ts = _to_bjt(str(snap.get("message_ts") or ""))
         if snap_ts:
             lines.append(f"（持仓更新于 {snap_ts}）")
     return "\n".join(lines)
@@ -814,8 +853,19 @@ def _push_new_open_group(out_dir: Path, items: list[dict]) -> None:
         return
 
     fresh.sort(key=lambda pair: str(pair[1].get("message_ts") or ""))
+    # 同组去重：同交易员+动作+方向+币种连发多条 → 只推最新一条
+    groups: dict[str, list[tuple[str, dict]]] = {}
+    for eid, row in fresh:
+        groups.setdefault(_event_dedup_key(row), []).append((eid, row))
+    to_send: list[tuple[str, dict]] = []
+    suppressed = 0
+    for _gkey, members in groups.items():
+        pick_eid, pick_row = _pick_latest_of_group(members)
+        to_send.append((pick_eid, pick_row))
+        suppressed += len(members) - 1
+    to_send.sort(key=lambda pair: str(pair[1].get("message_ts") or ""))
     pushed = 0
-    for eid, row in fresh[:20]:
+    for eid, row in to_send[:20]:
         snap = _find_latest_snapshot(items, str(row.get("trader_id") or ""))
         _tg_send(_signal_card_text(row, snap), chat_id=chat_id)
         pushed += 1
@@ -828,7 +878,7 @@ def _push_new_open_group(out_dir: Path, items: list[dict]) -> None:
             mark.add(eid)
             uniq.append(eid)
     store.write_text(json.dumps(uniq[-8000:], ensure_ascii=False), encoding="utf-8")
-    print(f"[group] pushed={pushed} baseline_skip={len(fresh) - pushed}")
+    print(f"[group] pushed={pushed} merged_dups={suppressed}")
 
 
 def main() -> int:
