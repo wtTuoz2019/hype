@@ -131,51 +131,97 @@ def _save_pushed(seen: set[str]) -> None:
     STORE.write_text(json.dumps(sorted(seen, key=lambda s: int(s) if s.isdigit() else 0)[-8000:], ensure_ascii=False), encoding="utf-8")
 
 
+def _make_client(cfg: dict) -> TelegramClient:
+    # session 数据库 busy_timeout，避免上一进程没退干净时 database is locked
+    from telethon.sessions import SQLiteSession
+
+    session = SQLiteSession(str(ROOT / "tele_ajcp66"))
+    try:
+        session._conn.execute(f"PRAGMA busy_timeout = 30000")
+    except Exception:  # noqa: BLE001
+        pass
+    client = TelegramClient(session, cfg["api_id"], cfg["api_hash"], timeout=30)
+    return client
+
+
+async def _connect_with_retry(client: TelegramClient, phone: str, tries: int = 30) -> bool:
+    """网络抖动/重启后连不上时持续重试（每次间隔 15s），连上返回 True。"""
+    for i in range(1, tries + 1):
+        try:
+            await client.connect()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print(f"[watch] connect attempt {i} failed: {exc}", flush=True)
+            await asyncio.sleep(15)
+    return False
+
+
 async def run(*, once: bool, dry: bool) -> None:
     _load_dotenv(ROOT / "web" / ".env")
     chat_id = (os.environ.get("TELEGRAM_NOTIFY_CHAT_ID") or "").strip() or "-5485116235"
     cfg = _load_config()
-    client = TelegramClient(str(ROOT / "tele_ajcp66"), cfg["api_id"], cfg["api_hash"])
-    await client.connect()
-    if not await client.is_user_authorized():
-        print("未登录：先运行 python3 tele_ajcp66.py --login", file=sys.stderr)
+    client = None
+    entity = None
+    for i in range(1, 40):
+        try:
+            client = _make_client(cfg)
+            if not await _connect_with_retry(client, cfg["phone"]):
+                continue
+            if not await client.is_user_authorized():
+                print("未登录：先运行 python3 tele_ajcp66.py --login", file=sys.stderr)
+                return
+            entity = await client.get_entity(GROUP)
+            break
+        except Exception as exc:  # noqa: BLE001  session 被上一进程锁住等
+            print(f"[watch] startup attempt {i} failed: {exc}", flush=True)
+            try:
+                if client:
+                    await client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            client = None
+            entity = None
+            await asyncio.sleep(30)
+    if client is None or entity is None:
+        print("[watch] give up starting; exit", file=sys.stderr)
         return
-    entity = await client.get_entity(GROUP)
 
     seen = _load_pushed()
     baseline = not STORE.is_file()
     all_ids: list[str] = []
-    first = True
     while True:
-        fresh: list[tuple[int, str]] = []
-        all_ids.clear()
-        async for msg in client.iter_messages(entity, limit=30):
-            mid = str(msg.id)
-            all_ids.append(mid)
-            text = clean_text(msg.message or "")
-            if not is_signal(text):
-                continue
-            if mid in seen:
-                continue
-            fresh.append((msg.id, text))
-        all_ids.sort(key=lambda s: int(s))
-        if baseline:
-            _save_pushed({x for x in all_ids})
-            print(f"[watch] baseline only: {len(all_ids)} messages recorded")
-            baseline = False
-        else:
-            fresh.sort(key=lambda pair: pair[0])
-            for mid, text in fresh[:10]:
-                if dry:
-                    print("=" * 50)
-                    print(f"[dry] would push #{mid}:")
-                    print(text)
-                else:
-                    _tg_send(text, chat_id)
-                    time.sleep(0.6)
-                seen.add(str(mid))
-            if fresh:
-                _save_pushed(seen)
+        try:
+            fresh: list[tuple[int, str]] = []
+            all_ids.clear()
+            async for msg in client.iter_messages(entity, limit=30):
+                mid = str(msg.id)
+                all_ids.append(mid)
+                text = clean_text(msg.message or "")
+                if not is_signal(text):
+                    continue
+                if mid in seen:
+                    continue
+                fresh.append((msg.id, text))
+            all_ids.sort(key=lambda s: int(s))
+            if baseline:
+                _save_pushed({x for x in all_ids})
+                print(f"[watch] baseline only: {len(all_ids)} messages recorded")
+                baseline = False
+            else:
+                fresh.sort(key=lambda pair: pair[0])
+                for mid, text in fresh[:10]:
+                    if dry:
+                        print("=" * 50)
+                        print(f"[dry] would push #{mid}:")
+                        print(text)
+                    else:
+                        _tg_send(text, chat_id)
+                        time.sleep(0.6)
+                    seen.add(str(mid))
+                if fresh:
+                    _save_pushed(seen)
+        except Exception as exc:  # noqa: BLE001  网络抖动等 → 等下一轮
+            print(f"[watch] poll error: {exc}", flush=True)
         if once:
             break
         await asyncio.sleep(20)
