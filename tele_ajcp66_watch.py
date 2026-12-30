@@ -189,6 +189,7 @@ async def run(*, once: bool, dry: bool) -> None:
     seen = _load_pushed()
     baseline = not STORE.is_file()
     all_ids: list[str] = []
+    disconnected_streak = 0
     while True:
         try:
             fresh: list[tuple[int, str]] = []
@@ -222,6 +223,21 @@ async def run(*, once: bool, dry: bool) -> None:
                     _save_pushed(seen)
         except Exception as exc:  # noqa: BLE001  网络抖动等 → 等下一轮
             print(f"[watch] poll error: {exc}", flush=True)
+            # telethon 自动重连失败后会永久僵死（Cannot send requests while
+            # disconnected），连续多轮同样错误 → 退出交给 launchd 重新拉起
+            if "disconnected" in str(exc):
+                disconnected_streak += 1
+                if disconnected_streak >= 6:  # ~2 分钟持续掉线
+                    print("[watch] connection dead; exiting for launchd restart", flush=True)
+                    try:
+                        await client.disconnect()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
+            else:
+                disconnected_streak = 0
+        else:
+            disconnected_streak = 0
         if once:
             break
         await asyncio.sleep(20)
